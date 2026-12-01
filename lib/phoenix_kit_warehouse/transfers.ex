@@ -33,6 +33,7 @@ defmodule PhoenixKitWarehouse.Transfers do
 
   alias PhoenixKitWarehouse.ActivityLog
   alias PhoenixKitWarehouse.DraftTrash
+  alias PhoenixKitWarehouse.LineOptions
   alias PhoenixKitWarehouse.SourceKinds
   alias PhoenixKitWarehouse.StockLedger
   alias PhoenixKitWarehouse.Transfer
@@ -181,7 +182,7 @@ defmodule PhoenixKitWarehouse.Transfers do
     location chosen yet".
   - Locks the row FOR UPDATE and re-checks status == "draft" (prevents
     double-shipping).
-  - Deduplicates lines by item_uuid.
+  - Deduplicates lines by item and options (`LineOptions.line_key/1`).
   - For each line with transfer_quantity > 0:
     - Captures `previous_source_quantity` = current on-hand at the source
       for audit.
@@ -215,13 +216,13 @@ defmodule PhoenixKitWarehouse.Transfers do
   end
 
   defp apply_ship(locked, performed_by_uuid, repo) do
-    lines = Enum.uniq_by(locked.lines, & &1["item_uuid"])
-    item_uuids = lines |> Enum.map(& &1["item_uuid"]) |> Enum.filter(& &1)
+    lines = Enum.uniq_by(locked.lines, &LineOptions.line_key/1)
+    item_uuids = lines |> Enum.map(& &1["item_uuid"]) |> Enum.filter(& &1) |> Enum.uniq()
 
     stock_map =
       item_uuids
       |> StockLedger.stock_for_items_at_location(locked.source_location_uuid, repo)
-      |> Map.new(&{&1.item_uuid, &1})
+      |> Map.new(&{&1.item_uuid, &1.quantity})
 
     mover = fn item_uuid, qty ->
       StockLedger.issue_quantity(item_uuid, qty,
@@ -230,7 +231,7 @@ defmodule PhoenixKitWarehouse.Transfers do
       )
     end
 
-    case apply_lines(lines, stock_map, "previous_source_quantity", mover) do
+    case apply_lines(lines, stock_map, "previous_source_quantity", mover, :out) do
       {:ok, audited_lines} ->
         locked
         |> Transfer.ship_changeset(audited_lines, performed_by_uuid)
@@ -255,7 +256,7 @@ defmodule PhoenixKitWarehouse.Transfers do
     check is cheap and guards against manually-corrupted data.
   - Locks the row FOR UPDATE and re-checks status == "in_transit" (prevents
     double-receiving).
-  - Deduplicates lines by item_uuid.
+  - Deduplicates lines by item and options (`LineOptions.line_key/1`).
   - For each line with transfer_quantity > 0:
     - Captures `previous_destination_quantity` = current on-hand at the
       destination for audit.
@@ -288,13 +289,13 @@ defmodule PhoenixKitWarehouse.Transfers do
   end
 
   defp apply_receive(locked, performed_by_uuid, repo) do
-    lines = Enum.uniq_by(locked.lines, & &1["item_uuid"])
-    item_uuids = lines |> Enum.map(& &1["item_uuid"]) |> Enum.filter(& &1)
+    lines = Enum.uniq_by(locked.lines, &LineOptions.line_key/1)
+    item_uuids = lines |> Enum.map(& &1["item_uuid"]) |> Enum.filter(& &1) |> Enum.uniq()
 
     stock_map =
       item_uuids
       |> StockLedger.stock_for_items_at_location(locked.destination_location_uuid, repo)
-      |> Map.new(&{&1.item_uuid, &1})
+      |> Map.new(&{&1.item_uuid, &1.quantity})
 
     mover = fn item_uuid, qty ->
       StockLedger.receive_quantity(item_uuid, qty,
@@ -303,7 +304,7 @@ defmodule PhoenixKitWarehouse.Transfers do
       )
     end
 
-    case apply_lines(lines, stock_map, "previous_destination_quantity", mover) do
+    case apply_lines(lines, stock_map, "previous_destination_quantity", mover, :in) do
       {:ok, audited_lines} ->
         locked
         |> Transfer.receive_changeset(audited_lines, performed_by_uuid)
@@ -321,29 +322,51 @@ defmodule PhoenixKitWarehouse.Transfers do
   # `{:error, reason}` — the moment `mover.(item_uuid, qty)` does. `mover` is
   # a 2-arity closure already carrying the location/repo for its leg
   # (`StockLedger.issue_quantity/3` for shipping, `receive_quantity/3` for
-  # receiving and for cancel's source credit-back).
-  defp apply_lines(lines, stock_map, audit_key, mover) do
+  # receiving and for cancel's source credit-back). `direction` is which way the
+  # leg moves this location's stock, so that a second line of an item records
+  # the quantity the first one left (`:out`) or reached (`:in`).
+  defp apply_lines(lines, stock_map, audit_key, mover, direction) do
     result =
-      Enum.reduce_while(lines, {:ok, []}, fn line, {:ok, acc} ->
+      Enum.reduce_while(lines, {:ok, [], stock_map}, fn line, {:ok, acc, balances} ->
         item_uuid = line["item_uuid"]
         qty = StockLedger.to_decimal(line["transfer_quantity"])
 
-        prior = Map.get(stock_map, item_uuid)
-        previous_quantity = if prior, do: prior.quantity, else: Decimal.new("0")
-        audited_line = Map.put(line, audit_key, previous_quantity)
-
         case maybe_move(mover, item_uuid, qty) do
-          :skip -> {:cont, {:ok, [audited_line | acc]}}
-          {:ok, _} -> {:cont, {:ok, [audited_line | acc]}}
-          {:error, reason} -> {:halt, {:error, reason}}
+          :skip ->
+            audited = Map.put(line, audit_key, Map.get(balances, item_uuid, Decimal.new(0)))
+            {:cont, {:ok, [audited | acc], balances}}
+
+          {:ok, result} ->
+            {before, after_qty} = movement_balances(direction, result, qty)
+            audited = Map.put(line, audit_key, before)
+            {:cont, {:ok, [audited | acc], Map.put(balances, item_uuid, after_qty)}}
+
+          {:error, reason} ->
+            {:halt, {:error, reason}}
         end
       end)
 
     case result do
-      {:ok, reversed} -> {:ok, Enum.reverse(reversed)}
+      {:ok, reversed, _moved} -> {:ok, Enum.reverse(reversed)}
       error -> error
     end
   end
+
+  # `{before, after}` of one line's movement, from the quantity the atomic
+  # write returned — exact even when another document moved the same stock in
+  # between. The mover returns a Decimal (`issue_quantity/3`) or a `%Stock{}`
+  # (`receive_quantity/3`); both shapes are read.
+  defp movement_balances(direction, result, qty) do
+    new_balance = movement_quantity(result)
+
+    case direction do
+      :out -> {Decimal.add(new_balance, qty), new_balance}
+      :in -> {Decimal.sub(new_balance, qty), new_balance}
+    end
+  end
+
+  defp movement_quantity(%{quantity: quantity}), do: StockLedger.to_decimal(quantity)
+  defp movement_quantity(quantity), do: StockLedger.to_decimal(quantity)
 
   defp maybe_move(mover, item_uuid, qty) do
     if Decimal.equal?(qty, Decimal.new("0")) do
@@ -436,13 +459,13 @@ defmodule PhoenixKitWarehouse.Transfers do
   # lines), snapshotting the pre-credit source quantity under
   # "reversed_source_quantity".
   defp apply_cancel(locked, performed_by_uuid, repo) do
-    lines = Enum.uniq_by(locked.lines, & &1["item_uuid"])
-    item_uuids = lines |> Enum.map(& &1["item_uuid"]) |> Enum.filter(& &1)
+    lines = Enum.uniq_by(locked.lines, &LineOptions.line_key/1)
+    item_uuids = lines |> Enum.map(& &1["item_uuid"]) |> Enum.filter(& &1) |> Enum.uniq()
 
     stock_map =
       item_uuids
       |> StockLedger.stock_for_items_at_location(locked.source_location_uuid, repo)
-      |> Map.new(&{&1.item_uuid, &1})
+      |> Map.new(&{&1.item_uuid, &1.quantity})
 
     mover = fn item_uuid, qty ->
       StockLedger.receive_quantity(item_uuid, qty,
@@ -451,7 +474,7 @@ defmodule PhoenixKitWarehouse.Transfers do
       )
     end
 
-    case apply_lines(lines, stock_map, "reversed_source_quantity", mover) do
+    case apply_lines(lines, stock_map, "reversed_source_quantity", mover, :in) do
       {:ok, audited_lines} ->
         locked
         |> Transfer.cancel_changeset(%{
